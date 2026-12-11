@@ -219,11 +219,18 @@ int main(int argc, char** argv) try {
 
   // After a layer's first half (its top-k on the host): make its experts resident and hand their slots to the second
   // half. Experts that would need an SSD read and weigh less than skip_w are dropped (weight 0).
+  // QBE_TRACE=file: append every decode step's routing (int32 pos, int32 layer, int32 ids[8], float weights[8]) for
+  // offline cache studies (tools/analysis/expert_trace.py).
+  static FILE* trace = std::getenv("QBE_TRACE") ? std::fopen(std::getenv("QBE_TRACE"), "ab") : nullptr;
   auto route = [&](int li, DecoderLayer& l) {
     const auto tw = Clock::now();
     int* ids = topk_idx_host + li * L::TOPK;
     int* sl = slots_host + li * L::TOPK;
     float* w = topk_w_host + li * L::TOPK;
+    if (trace) {
+      const int32_t hdr[2] = {pos, li};
+      std::fwrite(hdr, 4, 2, trace), std::fwrite(ids, 4, L::TOPK, trace), std::fwrite(w, 4, L::TOPK, trace);
+    }
     int keep[L::TOPK], nk = 0, ks[L::TOPK];
     for (int j = 0; j < L::TOPK; ++j)
       if (!(skip_w > 0 && w[j] < skip_w && cache.on_ssd(li, ids[j]))) keep[nk++] = j;
@@ -520,9 +527,13 @@ int main(int argc, char** argv) try {
       f.read(b.data(), b.size());
       return b;
     };
-    const auto tb = slurp(check_dir + "/tokens.i32"), lb = slurp(check_dir + "/logits.f32");
+    // QBE_CHECK_WRITE=1: make this run the reference (writes logits.f32 for tokens.i32), e.g. to measure later runs'
+    // drift from this engine's exact output rather than from the PyTorch model.
+    const bool write_ref = std::getenv("QBE_CHECK_WRITE") != nullptr;
+    const auto tb = slurp(check_dir + "/tokens.i32");
     const int T = (int)(tb.size() / 4);
-    const float* ref = reinterpret_cast<const float*>(lb.data());
+    auto lb = write_ref ? std::vector<char>((size_t)T * vocab * 4) : slurp(check_dir + "/logits.f32");
+    float* ref = reinterpret_cast<float*>(lb.data());
     if ((int64_t)lb.size() != (int64_t)T * vocab * 4) throw std::runtime_error("reference logits shape");
     const int32_t* toks = reinterpret_cast<const int32_t*>(tb.data());
     auto kld = [&](const float* r, const float* lg) {  // KL(ref || lg)
@@ -540,8 +551,14 @@ int main(int argc, char** argv) try {
     if (use_mtp && (int64_t)mb.size() != (int64_t)(T - 1) * vocab * 4) throw std::runtime_error("mtp_logits.f32 shape");
     double mkl = 0;
     int m_top1 = 0, m_agree = 0;
-    double kl_sum = 0, kl_max = 0;
+    double kl_sum = 0, kl_max = 0, nll_ref = 0, nll = 0;  // nll: of the text's own next token
     int top1 = 0;
+    auto logp = [&](const float* x, int tok) {
+      double mx = -1e30, s = 0;
+      for (int64_t i = 0; i < vocab; ++i) mx = std::max(mx, (double)x[i]);
+      for (int64_t i = 0; i < vocab; ++i) s += std::exp(x[i] - mx);
+      return x[tok] - mx - std::log(s);
+    };
     for (int t = 0; t < T; ++t) {
       if (use_mtp && t > 0) {  // h: streams of token t-1; draft for t+1
         const int d = mtp_draft(t - 1, toks[t], true);
@@ -552,7 +569,9 @@ int main(int argc, char** argv) try {
         m_agree += d == std::max_element(rt, rt + vocab) - rt;
       }
       step(toks[t]);
+      if (write_ref) std::memcpy(ref + (size_t)t * vocab, lg, vocab * 4);
       const float* r = ref + (size_t)t * vocab;
+      if (t + 1 < T) nll_ref -= logp(r, toks[t + 1]), nll -= logp(lg, toks[t + 1]);
       const double k = kld(r, lg);
       kl_sum += k;
       kl_max = std::max(kl_max, k);
@@ -560,6 +579,14 @@ int main(int argc, char** argv) try {
     }
     printf("check: %d tokens, mean KLD %.3e, max KLD %.3e, top-1 %d/%d, expert hit %.1f%%, %llu experts skipped\n", T, kl_sum / T,
            kl_max, top1, T, 100.0 * cache.hits / std::max<uint64_t>(1, cache.hits + cache.misses), (unsigned long long)skipped);
+    printf("check: perplexity of the text %.4f (reference %.4f)\n", std::exp(nll / (T - 1)), std::exp(nll_ref / (T - 1)));
+    if (write_ref) {
+      std::ofstream f(check_dir + "/logits.f32", std::ios::binary);
+      f.write(lb.data(), lb.size());
+      if (!f) throw std::runtime_error("cannot write " + check_dir + "/logits.f32");
+      printf("check: wrote %s/logits.f32\n", check_dir.c_str());
+      return 0;
+    }
     if (use_mtp)
       printf("check: mtp drafts vs reference MTP: mean KLD %.3e, top-1 %d/%d; agree with main model's next %d/%d\n",
              mkl / (T - 1), m_top1, T - 1, m_agree, T - 1);
@@ -678,6 +705,7 @@ int main(int argc, char** argv) try {
               "last layer+head of verify rounds\n", (unsigned long long)accepted, (unsigned long long)drafts,
               drafts ? 100.0 * accepted / drafts : 0.0, t_mtp, t_mtp_head, t_verify_tail);
     fflush(stderr);
+    if (trace) std::fflush(trace);
     if (!profile.empty() && !bench) cache.save_profile(profile);  // greedy bench text would skew the profile
     printf("E %d %.0f %d %.0f %.1f\n", n, feed_ms, n_new, ms_since(tg), dh + dm ? 100.0 * dh / (dh + dm) : 0.0);
     fflush(stdout);

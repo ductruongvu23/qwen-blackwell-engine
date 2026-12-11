@@ -4,6 +4,8 @@
 
 #include "model/expert_cache.h"
 
+#include <cuda_fp8.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -35,6 +37,100 @@ void pread(const std::string& file, uint64_t off, uint64_t n, void* out) {
   o.OffsetHigh = (DWORD)(off >> 32);
   DWORD got = 0;
   if (!ReadFile(h, out, (DWORD)n, &got, &o) || got != n) throw std::runtime_error("short read from " + file);
+}
+
+// Quality study of lower-bit experts (QBE_FAKEQ, off by default): each group of 16 is re-quantized from the
+// checkpoint's NVFP4 to a smaller code set, still stored as E2M1 codes + an FP8 scale so the kernels run unchanged.
+// QBE_FAKEQ="m,m,...@lo-hi;..." gives the allowed magnitudes (E2M1 values, the largest must be 6) per layer range:
+// "2,6" is 2-bit (codes +-1, +-3), "0,2,4,6" 3-bit uniform, "0,6" ternary. The group scale is chosen by search.
+// shortcut: simulation only (no smaller storage or speed gain); a real format needs its own file and kernel.
+const std::vector<std::vector<float>>& fakeq_levels() {
+  static const std::vector<std::vector<float>> lv = [] {
+    std::vector<std::vector<float>> r(64);
+    const char* env = std::getenv("QBE_FAKEQ");
+    if (!env || !*env) return r;
+    std::string s(env);
+    for (size_t a = 0; a < s.size();) {
+      size_t b = s.find(';', a);
+      if (b == std::string::npos) b = s.size();
+      const std::string part = s.substr(a, b - a);
+      const size_t at = part.find('@'), dash = part.find('-', at);
+      if (at == std::string::npos || dash == std::string::npos) throw std::runtime_error("QBE_FAKEQ: want m,m@lo-hi");
+      std::vector<float> m;
+      for (size_t i = 0; i < at;) {
+        size_t j = part.find(',', i);
+        if (j == std::string::npos || j > at) j = at;
+        m.push_back(std::stof(part.substr(i, j - i)));
+        i = j + 1;
+      }
+      std::sort(m.begin(), m.end());
+      if (m.empty() || m.back() != 6.f) throw std::runtime_error("QBE_FAKEQ: the largest magnitude must be 6");
+      const int lo = std::stoi(part.substr(at + 1, dash - at - 1)), hi = std::stoi(part.substr(dash + 1));
+      for (int l = std::max(0, lo); l <= hi && l < 64; ++l) r[l] = m;
+      a = b + 1;
+    }
+    fprintf(stderr, "QBE_FAKEQ=%s (simulated lower-bit experts)\n", env);
+    return r;
+  }();
+  return lv;
+}
+
+void fake_quant(int layer, uint8_t* slot, size_t w_bytes, size_t s_bytes) {
+  const std::vector<float>& m = fakeq_levels()[layer];
+  if (m.empty()) return;
+  static const float mag[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  static float fp8[256];
+  static const bool init = [] {
+    for (int i = 0; i < 256; ++i) {
+      __nv_fp8_e4m3 v;
+      v.__x = (__nv_fp8_storage_t)i;
+      fp8[i] = (float)v;
+    }
+    return true;
+  }();
+  (void)init;
+  const int nm = (int)m.size();
+  int mcode[8];
+  for (int i = 0; i < nm; ++i) {
+    mcode[i] = (int)(std::find(mag, mag + 8, m[i]) - mag);
+    if (mcode[i] == 8) throw std::runtime_error("QBE_FAKEQ: magnitudes must be E2M1 values");
+  }
+  for (int j = 0; j < 3; ++j) {
+    uint8_t* w = slot + j * w_bytes;
+    uint8_t* sc = slot + 3 * w_bytes + j * s_bytes;
+#pragma omp parallel for schedule(static)  // ~0.15 s per expert on one thread
+    for (int64_t g = 0; g < (int64_t)s_bytes; ++g) {
+      float x[16], gmax = 0.f;
+      const float s0 = fp8[sc[g]];
+      for (int k = 0; k < 16; ++k) {
+        const int code = (w[g * 8 + k / 2] >> (4 * (k & 1))) & 15;
+        x[k] = (code & 8 ? -1.f : 1.f) * mag[code & 7] * s0;
+        gmax = std::max(gmax, std::fabs(x[k]));
+      }
+      if (gmax == 0.f) continue;  // all-zero group: keep as is
+      float best = INFINITY;
+      uint8_t bs = sc[g], bq[8] = {};
+      for (int f = 0; f < 10; ++f) {  // candidate scales: max level at 100%..55% of the group max (clipping)
+        const __nv_fp8_e4m3 s8(gmax / 6.f * (1.f - 0.05f * f));
+        const float s = (float)s8;
+        if (s <= 0.f) continue;
+        float err = 0.f;
+        uint8_t q[8] = {};
+        for (int k = 0; k < 16; ++k) {
+          const float a = std::fabs(x[k]) / s;
+          int i = 0;
+          while (i + 1 < nm && a > 0.5f * (m[i] + m[i + 1])) ++i;
+          const float d = std::fabs(x[k]) - m[i] * s;
+          err += d * d;
+          const int code = mcode[i] == 0 ? 0 : (x[k] < 0 ? 8 : 0) | mcode[i];
+          q[k / 2] |= (uint8_t)(code << (4 * (k & 1)));
+        }
+        if (err < best) best = err, bs = s8.__x, std::memcpy(bq, q, 8);
+      }
+      sc[g] = bs;
+      std::memcpy(w + g * 8, bq, 8);
+    }
+  }
 }
 
 }  // namespace
@@ -121,6 +217,7 @@ ExpertCache::ExpertCache(const TensorIndex& idx, int layers, int experts, size_t
         bool ok = true;
         try {
           read_expert(key / experts_, key % experts_, host_buf_ + (size_t)i * SLOT_BYTES);
+          if (fq_cold(key)) fake_quant(key / experts_, host_buf_ + (size_t)i * SLOT_BYTES, W_BYTES, S_BYTES);
         } catch (...) {  // ensure() reads again itself and reports the error
           ok = false;
         }
@@ -306,6 +403,10 @@ void ExpertCache::ensure(int layer, const int* ids, int k, int* slots, cudaStrea
   }
   cv_.notify_all();
   if (err) std::rethrow_exception(err);
+  if (!fakeq_levels()[layer].empty()) {  // fake_quant runs its own parallel loop
+    for (int o = 0; o < n_own; ++o)
+      if (fq_cold(layer * experts_ + ids[miss_j[own[o]]])) fake_quant(layer, const_cast<uint8_t*>(src[own[o]]), W_BYTES, S_BYTES);
+  }
   read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   for (int m = 0; m < nm; ++m) {
     const int slot = slots[miss_j[m]];
@@ -340,6 +441,18 @@ bool ExpertCache::load_profile(const std::string& path, cudaStream_t s) {
   std::fclose(f);
   if (!ok) return false;
   usage_ = c;
+  // QBE_FAKEQ_HOT=f: the fraction f of each layer's experts this profile uses most keep NVFP4 under QBE_FAKEQ.
+  if (const char* hot = std::getenv("QBE_FAKEQ_HOT")) {
+    const int keep = (int)(std::atof(hot) * experts_);
+    fq_hot_.assign(c.size(), 0);
+    for (int l = 0; l < layers_; ++l) {
+      std::vector<int> e(experts_);
+      std::iota(e.begin(), e.end(), 0);
+      std::stable_sort(e.begin(), e.end(), [&](int a, int b) { return c[l * experts_ + a] > c[l * experts_ + b]; });
+      for (int i = 0; i < keep; ++i) fq_hot_[l * experts_ + e[i]] = 1;
+    }
+    fprintf(stderr, "QBE_FAKEQ_HOT=%s: %d experts per layer keep NVFP4\n", hot, keep);
+  }
   std::vector<int> order(c.size());
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return c[a] > c[b]; });
@@ -355,6 +468,7 @@ bool ExpertCache::load_profile(const std::string& path, cudaStream_t s) {
     for (int i = 0; i < n; ++i) {
       try {
         read_expert(order[first + i] / experts_, order[first + i] % experts_, host_buf_ + (size_t)i * SLOT_BYTES);
+        if (fq_cold(order[first + i])) fake_quant(order[first + i] / experts_, host_buf_ + (size_t)i * SLOT_BYTES, W_BYTES, S_BYTES);
       } catch (...) {
 #pragma omp critical
         err = std::current_exception();

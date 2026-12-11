@@ -82,6 +82,8 @@ class ExpertCache {
   // Slot layout into dst[SLOT_BYTES]; with parts > 1 only bytes [part, part + 1) * SLOT_BYTES / parts of it, so one
   // expert can be read as several concurrent requests (one request at a time leaves the NVMe mostly idle).
   void read_expert(int layer, int expert, uint8_t* dst, int part = 0, int parts = 1);
+  bool fq_cold(int key) const { return fq_hot_.empty() || !fq_hot_[key]; }  // QBE_FAKEQ applies to it
+  std::vector<uint8_t> fq_hot_;  // [layer][expert], QBE_FAKEQ_HOT
   int host_victim();  // caller holds mu_: lowest-scored entry not being read or copied from; -1 if none
   void host_drop(int i);                                  // caller holds mu_
 

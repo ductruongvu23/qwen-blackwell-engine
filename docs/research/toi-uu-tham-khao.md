@@ -338,3 +338,28 @@ token rồi thử lại) nhưng văn xuôi vẫn chậm hơn ~11% (ít slot VRAM
 
 Ghi chú khác: `--skip-w` cần cache ấm. Không có profile (lần chạy đầu / `--profile none`) thì KLD 22 token là 0,17
 thay vì ~0,04.
+
+## 10. Đo trước khi tối ưu tiếp: trùng expert, mô phỏng cache, expert bit thấp (2026-12-11)
+
+Công cụ: `QBE_TRACE=file` (ghi routing), `tools/analysis/expert_trace.py` (trùng lặp + mô phỏng LFU/LRU/Belady),
+`QBE_FAKEQ` / `QBE_FAKEQ_HOT` (giả lập expert bit thấp, chỉ đo chất lượng), `QBE_CHECK_WRITE=1` với `--check`
+(lấy chính engine làm tham chiếu; `C:\models\qbe_eval`: 406 token tiếng Việt + Python + tiếng Anh).
+
+- Hai token liền nhau dùng chung expert/layer: truyện 4,7/8, danh sách 4,0/8, code 2,9/8. Engine đã nạp hợp expert
+  một lần, nên lượt kiểm tra MTP với code vẫn nạp ~13 expert/layer: gom thêm không cứu được.
+- Mô phỏng cache (1.732 token, cache rỗng): miss VRAM LFU 8,7%, LRU 8,8%, Belady 4,3%; gấp đôi dung lượng 2,7%.
+  Thuật toán thay expert gần hết dư địa; chỉ dung lượng hiệu dụng mới tạo khác biệt lớn.
+- Chất lượng (so với NVFP4 `--skip-w 0`, perplexity 4,034):
+
+| Cấu hình | KLD | Top-1 | Perplexity |
+|---|---|---|---|
+| `--skip-w 0.1` mặc định (profile ấm) | 0,033 | 375/406 | 4,096 |
+| Q3 {0,1.5,3,6} toàn bộ expert | 0,123 | 349/406 | 3,958 |
+| Q3, giữ 25% expert hay dùng ở NVFP4 | 0,045 | 372/406 | 4,035 |
+| Q3, giữ 50% | 0,031 | 380/406 | 4,013 |
+| Q2 {±1,±3} toàn bộ | 0,749 | 292/406 | 6,249 |
+| Q2, giữ 25% | 0,137 | 351/406 | 4,299 |
+| Q2, giữ 50% | 0,072 | 366/406 | 3,980 |
+
+Kết luận: Q2 toàn bộ không dùng được. Q3 cho nửa expert ít dùng lệch ngang `--skip-w 0.1`, nhưng chỉ làm nhỏ phần đó
+~22% (3,5 so với 4,5 bit). Chưa có định dạng thật nên chưa đo tốc độ.
