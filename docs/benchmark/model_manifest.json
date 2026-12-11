@@ -1,0 +1,125 @@
+{
+  "model_dir": "C:/models/Qwen4-35B-A3B-NVFP4",
+  "tensors": 124267,
+  "total_bytes": 46861194748,
+  "categories": {
+    "ple_table": {
+      "tensors": 128,
+      "bytes": 20480458752,
+      "q6_bytes": 20480458752,
+      "dtypes": {
+        "F8_E4M3": 20480458752
+      }
+    },
+    "ple_other": {
+      "tensors": 10,
+      "bytes": 42058012,
+      "q6_bytes": 16498972,
+      "dtypes": {
+        "I64": 280,
+        "F32": 4,
+        "BF16": 42057728
+      }
+    },
+    "routed_experts": {
+      "tensors": 122880,
+      "bytes": 18119639040,
+      "q6_bytes": 18119639040,
+      "dtypes": {
+        "F32": 245760,
+        "F8_E4M3": 2013265920,
+        "U8": 16106127360
+      }
+    },
+    "embed_tokens": {
+      "tensors": 1,
+      "bytes": 1017118720,
+      "q6_bytes": 397312000,
+      "dtypes": {
+        "BF16": 1017118720
+      }
+    },
+    "hyper_conn": {
+      "tensors": 323,
+      "bytes": 686047232,
+      "q6_bytes": 271990784,
+      "dtypes": {
+        "BF16": 686047232
+      }
+    },
+    "gdn": {
+      "tensors": 270,
+      "bytes": 2023107840,
+      "q6_bytes": 796273920,
+      "dtypes": {
+        "BF16": 2023107840
+      }
+    },
+    "router": {
+      "tensors": 40,
+      "bytes": 41943040,
+      "q6_bytes": 41943040,
+      "dtypes": {
+        "BF16": 41943040
+      }
+    },
+    "shared_expert": {
+      "tensors": 160,
+      "bytes": 251822080,
+      "q6_bytes": 98467840,
+      "dtypes": {
+        "BF16": 251822080
+      }
+    },
+    "full_attn": {
+      "tensors": 90,
+      "bytes": 571489280,
+      "q6_bytes": 223247360,
+      "dtypes": {
+        "BF16": 571489280
+      }
+    },
+    "visual": {
+      "tensors": 333,
+      "bytes": 893142496,
+      "q6_bytes": 351535456,
+      "dtypes": {
+        "BF16": 893142496
+      }
+    },
+    "lm_head": {
+      "tensors": 1,
+      "bytes": 1017118720,
+      "q6_bytes": 397312000,
+      "dtypes": {
+        "BF16": 1017118720
+      }
+    },
+    "mtp": {
+      "tensors": 31,
+      "bytes": 1717249536,
+      "q6_bytes": 1653032448,
+      "dtypes": {
+        "BF16": 1717249536
+      }
+    }
+  },
+  "routed_experts": {
+    "count": 10240,
+    "layers": 40,
+    "bytes_each": 1769496,
+    "tensors_each": 12,
+    "split_across_shards": 2,
+    "span_bytes_min_median_max": [
+      1272644800,
+      3342764376,
+      4999751320
+    ]
+  },
+  "vram_budget": {
+    "vram_mib": 7290,
+    "reserve_mib": 1024,
+    "dense_bf16_bytes": 4633586204,
+    "dense_q6_bytes": 1845733916
+  }
+}

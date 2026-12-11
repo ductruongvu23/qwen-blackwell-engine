@@ -1,0 +1,9 @@
+build/
+bin/
+*.exe
+*.obj
+*.pdb
+__pycache__/
+*.qbe_profile
+*.nsys-rep
+*.sqlite
