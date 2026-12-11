@@ -7,3 +7,4 @@ __pycache__/
 *.qbe_profile
 *.nsys-rep
 *.sqlite
+*.qbe_mtp

@@ -332,9 +332,11 @@ bool ExpertCache::load_profile(const std::string& path, cudaStream_t s) {
   FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) return false;
   uint32_t hdr[3];
-  std::vector<uint32_t> c(usage_.size());
-  const bool ok = std::fread(hdr, 4, 3, f) == 3 && hdr[0] == 0x50454251u && hdr[1] == (uint32_t)layers_ &&
-                  hdr[2] == (uint32_t)experts_ && std::fread(c.data(), 4, c.size(), f) == c.size();
+  std::vector<uint32_t> c(usage_.size(), 0);
+  // Runs with and without the MTP layer share the file: read the layers both have.
+  bool ok = std::fread(hdr, 4, 3, f) == 3 && hdr[0] == 0x50454251u && hdr[2] == (uint32_t)experts_;
+  const size_t n = ok ? (size_t)std::min<uint32_t>(hdr[1], (uint32_t)layers_) * experts_ : 0;
+  ok = ok && std::fread(c.data(), 4, n, f) == n;
   std::fclose(f);
   if (!ok) return false;
   usage_ = c;

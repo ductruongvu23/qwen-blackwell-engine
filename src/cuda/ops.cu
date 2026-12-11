@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 
@@ -67,6 +68,59 @@ __global__ void i8_gemv_kernel(const int8_t* __restrict__ w, const float* __rest
   }
   acc = warp_sum(acc);
   if (lane == 0) y[row] = acc * scale[row];
+}
+
+// The same two kernels for N input vectors x[N][cols] -> y[N][rows]: each weight row is read once for all of them.
+// Per vector the arithmetic is the one-vector kernel's, in the same order, so results match it bit for bit.
+template <int N>
+__global__ void bf16_gemv_n_kernel(const __nv_bfloat16* __restrict__ w, int64_t rows, int64_t cols,
+                                   const float* __restrict__ x, float* __restrict__ y) {
+  const int64_t row = (int64_t)blockIdx.x * WARPS + threadIdx.x / 32;
+  if (row >= rows) return;
+  const int lane = threadIdx.x & 31;
+  float acc[N] = {};
+  for (int64_t c = lane * 8; c < cols; c += 256) {
+    const uint4 v = *reinterpret_cast<const uint4*>(w + row * cols + c);
+    const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = __bfloat1622float2(p[i]);
+#pragma unroll
+      for (int j = 0; j < N; ++j) acc[j] += f.x * x[j * cols + c + 2 * i] + f.y * x[j * cols + c + 2 * i + 1];
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < N; ++j) {
+    const float a = warp_sum(acc[j]);
+    if (lane == 0) y[j * rows + row] = a;
+  }
+}
+
+template <int N>
+__global__ void i8_gemv_n_kernel(const int8_t* __restrict__ w, const float* __restrict__ scale, int64_t rows,
+                                 int64_t cols, const float* __restrict__ x, float* __restrict__ y) {
+  const int64_t row = (int64_t)blockIdx.x * WARPS + threadIdx.x / 32;
+  if (row >= rows) return;
+  const int lane = threadIdx.x & 31;
+  float acc[N] = {};
+  for (int64_t c = lane * 16; c < cols; c += 512) {
+    const int4 v = *reinterpret_cast<const int4*>(w + row * cols + c);
+    const int8_t* q = reinterpret_cast<const int8_t*>(&v);
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+      const float4* x4 = reinterpret_cast<const float4*>(x + j * cols + c);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float4 f = x4[i];
+        acc[j] += (float)q[4 * i] * f.x + (float)q[4 * i + 1] * f.y + (float)q[4 * i + 2] * f.z + (float)q[4 * i + 3] * f.w;
+      }
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < N; ++j) {
+    const float a = warp_sum(acc[j]);
+    if (lane == 0) y[j * rows + row] = a * scale[row];
+  }
 }
 
 // One block per row.
@@ -401,6 +455,26 @@ void linear(const Linear& w, const float* x, float* y, cudaStream_t s) {
   if (!w.bf16 || w.cols % 8) throw std::runtime_error("linear: no weights or cols not a multiple of 8");
   bf16_gemv_kernel<<<blocks(w.rows, WARPS), WARPS * 32, 0, s>>>(w.bf16, w.rows, w.cols, x, y);
   cuda_check(cudaGetLastError(), "bf16 gemv");
+}
+
+void linear_n(const Linear& w, const float* x, float* y, int n, cudaStream_t s) {
+  if (w.q6.ql || n > 4 || (!w.i8 && (!w.bf16 || w.cols % 8))) {  // Q6, or more vectors than the kernels take
+    for (int j = 0; j < n; ++j) linear(w, x + j * w.cols, y + j * w.rows, s);
+    return;
+  }
+  const unsigned g = blocks(w.rows, WARPS);
+  auto go = [&](auto tag) {
+    constexpr int N = decltype(tag)::value;
+    if (w.i8) i8_gemv_n_kernel<N><<<g, WARPS * 32, 0, s>>>(w.i8, w.i8_scale, w.rows, w.cols, x, y);
+    else bf16_gemv_n_kernel<N><<<g, WARPS * 32, 0, s>>>(w.bf16, w.rows, w.cols, x, y);
+  };
+  switch (n) {
+    case 1: go(std::integral_constant<int, 1>{}); break;
+    case 2: go(std::integral_constant<int, 2>{}); break;
+    case 3: go(std::integral_constant<int, 3>{}); break;
+    default: go(std::integral_constant<int, 4>{}); break;
+  }
+  cuda_check(cudaGetLastError(), "gemv n");
 }
 
 void rmsnorm_1p(const float* x, const float* w, float* y, int groups, int group, float eps, cudaStream_t s) {

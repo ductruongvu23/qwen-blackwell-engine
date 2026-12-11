@@ -124,9 +124,14 @@ void hyper_connection(const HyperConn& w, DecoderLayer& L, const float* h, float
 
 DecoderLayer load_layer(const TensorIndex& idx, int layer, DenseFormat fmt, DeviceArena& arena, int max_ctx,
                         bool experts_in_vram) {
+  return load_layer_at(idx, "model.language_model.layers." + std::to_string(layer) + ".", fmt, arena, max_ctx,
+                       experts_in_vram);
+}
+
+DecoderLayer load_layer_at(const TensorIndex& idx, const std::string& p, DenseFormat fmt, DeviceArena& arena,
+                           int max_ctx, bool experts_in_vram) {
   using L = DecoderLayer;
   Loader ld{idx, arena, fmt, {}};
-  const std::string p = "model.language_model.layers." + std::to_string(layer) + ".";
   DecoderLayer g;
   g.hc_attn = ld.hc(p + "attn_hyper_connection");
   g.hc_mlp = ld.hc(p + "mlp_hyper_connection");
@@ -275,7 +280,7 @@ void ple_ids(const DecoderLayer::Ple& p, int64_t token, int64_t ids[DecoderLayer
   }
 }
 
-void ple_fetch(DecoderLayer& L, int64_t token, cudaStream_t s) {
+void ple_fetch(DecoderLayer& L, int64_t token, cudaStream_t s, float* dst) {
   using P = DecoderLayer::Ple;
   P& p = L.ple;
   int64_t ids[P::HEADS];
@@ -292,19 +297,21 @@ void ple_fetch(DecoderLayer& L, int64_t token, cudaStream_t s) {
       p.emb_host[hd * P::HEAD_DIM + j] = (float)f * p.scale;
     }
   }
-  cuda_check(cudaMemcpyAsync(p.emb, p.emb_host, P::HEADS * P::HEAD_DIM * 4, cudaMemcpyHostToDevice, s), "ple emb");
+  cuda_check(cudaMemcpyAsync(dst ? dst : p.emb, p.emb_host, P::HEADS * P::HEAD_DIM * 4, cudaMemcpyHostToDevice, s),
+             "ple emb");
   p.prev[1] = p.prev[0];
   p.prev[0] = token;
   p.seg_len = token == p.eos ? 0 : p.seg_len + 1;
 }
 
 namespace {
-void ple_step(DecoderLayer& L, float* h, cudaStream_t s) {
+void ple_step(DecoderLayer& L, float* h, cudaStream_t s, const float* emb = nullptr) {
   using P = DecoderLayer::Ple;
   P& p = L.ple;
-  linear(p.key_proj, p.emb, p.k, s);
+  if (!emb) emb = p.emb;
+  linear(p.key_proj, emb, p.k, s);
   rmsnorm_1p(p.k, p.norm_key, p.k, L.S, L.D, 1e-6f, s);
-  linear(p.value_proj, p.emb, p.v, s);
+  linear(p.value_proj, emb, p.v, s);
   rmsnorm_1p(h, p.norm_query, p.q, L.S, L.D, 1e-6f, s);
   ple_gate(p.k, p.q, p.v, p.g, L.S, L.D, s);
   rmsnorm_1p(p.g, p.norm_conv, p.gn, L.S, L.D, 1e-6f, s);
@@ -359,6 +366,130 @@ void layer_step_moe(DecoderLayer& L, float* h, cudaStream_t s) {
   hc_inject(h, L.inj, L.y_mlp, L.S, L.D, s);
 }
 
+LayerBatch make_layer_batch() {
+  using L = DecoderLayer;
+  using P = DecoderLayer::Ple;
+  constexpr int N = LayerBatch::N;
+  LayerBatch b;
+  auto f = [](size_t per) {
+    float* p;
+    cuda_check(cudaMalloc(&p, per * N * 4), "layer batch");
+    return p;
+  };
+  b.h = f(L::S * L::D);
+  b.ple_emb = f(P::HEADS * P::HEAD_DIM);
+  b.hn = f(L::S * L::D);
+  b.t_low = f(L::LOWRANK);
+  b.mix = f(L::S * L::D);
+  b.inj_raw = f(L::S);
+  b.inj = f(L::S);
+  b.x_attn = f(L::D);
+  b.qg = f(2 * 16 * 256);
+  b.kb = f(2 * 256);
+  b.vb = f(2 * 256);
+  b.qr = f(16 * 256);
+  b.o = f(L::HV * L::DH);
+  b.y_attn = f(L::D);
+  b.qkv_raw = f(L::CONV);
+  b.qkv_c = f(L::CONV);
+  b.zb = f(L::HV * L::DH);
+  b.ab = f(L::HV);
+  b.bb = f(L::HV);
+  b.x_mlp = f(L::D);
+  b.logits = f(L::E);
+  b.topk_w = f(L::TOPK);
+  b.act = f(L::TOPK * L::I);
+  b.sh_g = f(L::SHARED_I);
+  b.sh_u = f(L::SHARED_I);
+  b.sh_out = f(L::D);
+  b.gate_logit = f(1);
+  b.y_mlp = f(L::D);
+  b.zeros = f(L::S);
+  cuda_check(cudaMemset(b.zeros, 0, N * L::S * 4), "batch zeros");
+  cuda_check(cudaMalloc(&b.topk_idx, N * L::TOPK * sizeof(int)), "layer batch");
+  cuda_check(cudaMalloc(&b.pos, N * sizeof(int)), "layer batch");
+  return b;
+}
+
+namespace {
+// hyper_connection() for b.n tokens: x[t] from b.h[t], with the low-rank matrices read once.
+void hyper_connection_n(const HyperConn& w, LayerBatch& b, float* x, float* inj, cudaStream_t s) {
+  using L = DecoderLayer;
+  const int n = b.n;
+  for (int t = 0; t < n; ++t) rmsnorm_1p(b.h + t * L::S * L::D, w.norm_w, b.hn + t * L::S * L::D, L::S, L::D, 1e-6f, s);
+  linear_n(w.down, b.hn, b.t_low, n, s);
+  silu_scaled(b.t_low, n * L::LOWRANK, 1.f / L::S, s);
+  linear_n(w.up, b.t_low, b.mix, n, s);
+  if (w.inject.rows) linear_n(w.inject, b.hn, b.inj_raw, n, s);
+  for (int t = 0; t < n; ++t)
+    hc_mix(b.mix + t * L::S * L::D, b.hn + t * L::S * L::D, x + t * L::D, w.inject.rows ? b.inj_raw + t * L::S : b.zeros,
+           w.inject.rows ? inj + t * L::S : b.zeros + L::S, L::S, L::D, s);
+}
+}  // namespace
+
+void layer_pre_n(DecoderLayer& L, LayerBatch& b, float* snap_rec, float* snap_conv, float* snap_ple, cudaStream_t s) {
+  using P = DecoderLayer::Ple;
+  const int n = b.n, SD = L.S * L.D;
+  if (L.has_ple)
+    for (int t = 0; t < n; ++t) {
+      ple_step(L, b.h + t * SD, s, b.ple_emb + t * P::HEADS * P::HEAD_DIM);
+      if (t == 0 && snap_ple)
+        cuda_check(cudaMemcpyAsync(snap_ple, L.ple.state, (size_t)(P::KS - 1) * P::DIL * SD * 4, cudaMemcpyDeviceToDevice,
+                                   s), "snap ple");
+    }
+  hyper_connection_n(L.hc_attn, b, b.x_attn, b.inj, s);
+  if (L.is_attn) {
+    const int qd = L.attn.hq * L.attn.dh, kvd = L.attn.hkv * L.attn.dh;
+    linear_n(L.q_proj, b.x_attn, b.qg, n, s);
+    linear_n(L.k_proj, b.x_attn, b.kb, n, s);
+    linear_n(L.v_proj, b.x_attn, b.vb, n, s);
+    for (int t = 0; t < n; ++t) {  // in order: token t attends to the keys of tokens before it
+      AttnParams ap = L.attn;
+      ap.pos_dev = b.pos + t;
+      attn_prep(ap, b.qg + t * 2 * qd, b.kb + t * kvd, b.vb + t * kvd, b.qr + t * qd, L.k_cache, L.v_cache, 0, s);
+      attn_decode(ap, b.qr + t * qd, L.k_cache, L.v_cache, b.qg + t * 2 * qd, b.o + t * qd, 1, s);  // n_ctx from pos_dev
+    }
+    linear_n(L.o_proj, b.o, b.y_attn, n, s);
+  } else {
+    linear_n(L.qkv, b.x_attn, b.qkv_raw, n, s);
+    linear_n(L.z, b.x_attn, b.zb, n, s);
+    linear_n(L.a, b.x_attn, b.ab, n, s);
+    linear_n(L.b, b.x_attn, b.bb, n, s);
+    for (int t = 0; t < n; ++t) {
+      conv_silu_step(b.qkv_raw + t * L.CONV, L.conv_state, L.conv_w, b.qkv_c + t * L.CONV, L.CONV, L.K, s);
+      gdn_step(L.gdn, b.qkv_c + t * L.CONV, b.ab + t * L.HV, b.bb + t * L.HV, b.zb + t * L.HV * L.DH, L.rec_state,
+               b.o + t * L.HV * L.DH, s);
+      if (t == 0 && snap_rec) {
+        cuda_check(cudaMemcpyAsync(snap_rec, L.rec_state, (size_t)L.HV * L.DH * L.DH * 4, cudaMemcpyDeviceToDevice, s),
+                   "snap rec");
+        cuda_check(cudaMemcpyAsync(snap_conv, L.conv_state, (size_t)(L.K - 1) * L.CONV * 4, cudaMemcpyDeviceToDevice, s),
+                   "snap conv");
+      }
+    }
+    linear_n(L.out, b.o, b.y_attn, n, s);
+  }
+  for (int t = 0; t < n; ++t) hc_inject(b.h + t * SD, b.inj + t * L.S, b.y_attn + t * L.D, L.S, L.D, s);
+  hyper_connection_n(L.hc_mlp, b, b.x_mlp, b.inj, s);
+  linear_n(L.router, b.x_mlp, b.logits, n, s);
+  for (int t = 0; t < n; ++t) router_topk(b.logits + t * L.E, L.E, L.TOPK, b.topk_idx + t * L.TOPK, b.topk_w + t * L.TOPK, s);
+}
+
+void layer_moe_n(DecoderLayer& L, LayerBatch& b, cudaStream_t s) {
+  const int n = b.n;
+  for (int t = 0; t < n; ++t)
+    moe_experts(L.experts, b.topk_idx + t * L.TOPK, b.topk_w + t * L.TOPK, L.TOPK, b.x_mlp + t * L.D,
+                b.act + t * L.TOPK * L.I, b.y_mlp + t * L.D, L.D, L.I, s);
+  linear_n(L.sh_gate, b.x_mlp, b.sh_g, n, s);
+  linear_n(L.sh_up, b.x_mlp, b.sh_u, n, s);
+  silu_mul(b.sh_g, b.sh_u, n * L.SHARED_I, s);
+  linear_n(L.sh_down, b.sh_g, b.sh_out, n, s);
+  linear_n(L.sh_gate_logit, b.x_mlp, b.gate_logit, n, s);
+  for (int t = 0; t < n; ++t) {
+    add_gated(b.y_mlp + t * L.D, b.sh_out + t * L.D, b.gate_logit + t, L.D, s);
+    hc_inject(b.h + t * L.S * L.D, b.inj + t * L.S, b.y_mlp + t * L.D, L.S, L.D, s);
+  }
+}
+
 }  // namespace qbe
 
 namespace qbe {
@@ -377,6 +508,44 @@ ModelHead load_head(const TensorIndex& idx, DenseFormat fmt, DeviceArena& arena)
   m.zeros = ld.scratch(2 * L::S);
   cuda_check(cudaMemset(m.zeros, 0, 2 * L::S * 4), "zeros");
   return m;
+}
+
+MtpHead load_mtp(const TensorIndex& idx, DenseFormat fmt, DeviceArena& arena, int max_ctx, const ModelHead& main) {
+  using L = DecoderLayer;
+  Loader ld{idx, arena, fmt, {}};
+  MtpHead m;
+  m.norm_e = ld.f32("mtp.pre_fc_norm_embedding.weight", L::D);
+  m.norm_h = ld.f32("mtp.pre_fc_norm_hidden.weight", L::S * L::D);
+  m.fc_e = ld.linear("mtp.fc_embedding.weight", L::D, L::D);
+  m.fc_h = ld.linear("mtp.fc_hidden.weight", L::D, L::D);
+  m.layer = load_layer_at(idx, "mtp.layers.0.", fmt, arena, max_ctx, /*experts_in_vram=*/false);
+  if (!m.layer.is_attn || m.layer.has_ple) throw std::runtime_error("mtp.layers.0: expected a full-attention layer");
+  m.head = main;  // shares lm_head and scratch; only the final mixer differs
+  m.head.mixer = ld.hc("mtp.hyper_connection_mixer", /*inject=*/false);
+  m.emb = ld.scratch(L::D);
+  m.e_proj = ld.scratch(L::D);
+  m.hn = ld.scratch(L::S * L::D);
+  m.h = ld.scratch(L::S * L::D);
+  m.zeros = ld.scratch(L::D);
+  cuda_check(cudaMemset(m.zeros, 0, L::D * 4), "mtp zeros");
+  return m;
+}
+
+void mtp_input(MtpHead& m, const float* h_last, cudaStream_t s) {
+  using L = DecoderLayer;
+  rmsnorm_1p(m.emb, m.norm_e, m.emb, 1, L::D, 1e-6f, s);
+  linear(m.fc_e, m.emb, m.e_proj, s);
+  rmsnorm_1p(h_last, m.norm_h, m.hn, L::S, L::D, 1e-6f, s);
+  for (int st = 0; st < L::S; ++st) {  // fc_hidden per stream, plus the token's projection on every stream
+    linear(m.fc_h, m.hn + st * L::D, m.h + st * L::D, s);
+    add2(m.h + st * L::D, m.e_proj, m.zeros, L::D, s);
+  }
+}
+
+void head_logits_n(ModelHead& m, LayerBatch& b, float* logits, cudaStream_t s) {
+  using L = DecoderLayer;
+  hyper_connection_n(m.mixer, b, b.x_attn, nullptr, s);
+  linear_n(m.lm_head, b.x_attn, logits, b.n, s);
 }
 
 void head_logits(ModelHead& m, const float* h, float* logits, cudaStream_t s) {

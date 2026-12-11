@@ -6,11 +6,11 @@ set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_ARCHITECTURES 120f)  # f: sm_120 family features (hardware FP4 convert)
 
 add_library(qbe_core STATIC src/core/safetensors.cpp src/cuda/q6.cu src/cuda/nvfp4.cu src/cuda/ops.cu src/model/decoder_layer.cu
-            src/model/expert_cache.cpp)
+            src/model/expert_cache.cpp src/model/mtp_experts.cpp)
 target_include_directories(qbe_core PUBLIC src)
 find_package(CUDAToolkit REQUIRED)
 target_link_libraries(qbe_core PUBLIC CUDA::cudart)
-set_source_files_properties(src/model/expert_cache.cpp PROPERTIES COMPILE_OPTIONS "/openmp")
+set_source_files_properties(src/model/expert_cache.cpp src/model/mtp_experts.cpp PROPERTIES COMPILE_OPTIONS "/openmp")
 
 add_executable(q6_check tests/integration/q6_check.cu)
 target_link_libraries(q6_check PRIVATE qbe_core)

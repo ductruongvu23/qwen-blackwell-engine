@@ -24,6 +24,8 @@ struct Linear {
 void i8_quantize_bf16(const __nv_bfloat16* w, int64_t rows, int64_t cols, int8_t* q, float* scale, cudaStream_t s);
 // y[rows] = W x.
 void linear(const Linear& w, const float* x, float* y, cudaStream_t s);
+// y[n][rows] = W x[n][cols]: the weights are read once for all n vectors (n <= 4; more, or Q6, loops linear()).
+void linear_n(const Linear& w, const float* x, float* y, int n, cudaStream_t s);
 
 // y = x * rsqrt(mean(x^2) + eps) * (1 + w), per group of `group` values (n = groups * group). y may alias x.
 void rmsnorm_1p(const float* x, const float* w, float* y, int groups, int group, float eps, cudaStream_t s);

@@ -29,7 +29,7 @@ TensorIndex load_safetensors_dir(const std::string& dir);
 // Reads a tensor's raw bytes into `out` (resized to nbytes).
 void read_tensor(const TensorInfo& t, std::vector<uint8_t>& out);
 // Reads bytes [byte_offset, byte_offset + n) of a tensor into `out`.
-// shortcut: opens the file per call; fine for a few rows per token, use a kept-open unbuffered handle on the hot path.
+// Keeps one open handle per file and thread.
 void read_tensor_range(const TensorInfo& t, uint64_t byte_offset, uint64_t n, void* out);
 
 }  // namespace qbe

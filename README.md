@@ -79,6 +79,8 @@ Experts in neither tier are read from the safetensors shards on demand. Each rea
 - **Expert skipping** (`--skip-w`, default 0.1): an expert that would need an SSD read and has router weight below 0.1 is
   dropped for that token. Measured: ~35% faster chat, KL divergence vs reference 0.028 → 0.040, same top-1. Because it
   depends on what is cached at that moment, the same seed can give different text. `--skip-w 0` is exact and repeatable.
+  It relies on a warm cache: with no usage profile (a first run, or `--profile none`) far more experts are on the SSD
+  and get dropped (KL divergence 0.17 instead of 0.04 on the 22-token check).
 - **MoE kernels**: NVFP4 decoded with the Blackwell hardware convert `cvt.rn.f16x2.e2m1x2` (built for `sm_120f`); each warp
   keeps its slice of the input in registers and reuses it over 4 rows. 2.3× faster than a row-per-warp kernel.
 - **Dense GEMV**: int8 weights, one warp per row, 16-byte loads; runs at ~250–300 GB/s, close to the 360 GB/s VRAM limit.
@@ -87,6 +89,20 @@ Experts in neither tier are read from the safetensors shards on demand. Each rea
 - Background prefetch (running the next layers' routers early to guess experts) is implemented but **off by default**:
   once SSD reads were parallel, on-demand reads beat ~57%-accurate guesses that compete for the SSD. `QBE_AHEAD=2`
   turns it back on.
+
+- **Speculative decoding with the checkpoint's own MTP layer** (`--mtp 1`, off by default). The checkpoint ships one
+  multi-token-prediction layer (`mtp.*`, BF16) that `transformers` ignores, so there is no reference wiring;
+  `tools/reference/mtp_probe.py` tried the wirings the tensor shapes allow and found one whose guesses agree with the
+  main model 13/20 times (the others: 2–3/20). Its 256 experts are quantized once to NVFP4 into
+  `<model_dir>.qbe_mtp` (~450 MB) and stream through the same expert cache. Each round verifies
+  [sampled token, MTP guess] in one batched pass (dense weights read once for both, recurrent state rolled back on a
+  miss); the output is identical to decoding without MTP (checked token for token). Rounds are only taken while recent
+  guesses are mostly right (≥ 55%).
+
+  Measured (alternating runs): greedy decoding **+14%** (31.7 → 36.1 tok/s), chat at temperature 0.7 no gain for code
+  (guesses ~85% right) and **−11%** for prose (~35% right). Verifying two tokens still loads both tokens' experts,
+  which is most of a token's cost on this machine, so a round costs ~1.5 plain steps. Use it for greedy or very
+  predictable output.
 
 Per decoded token in chat, roughly: 14 ms GPU kernels, 2 ms last layer + `lm_head`, 4 ms PCIe expert copies, 10–12 ms
 waiting for the SSD.
@@ -127,9 +143,10 @@ $env:QBE_MODEL = "C:\models\Qwen4-35B-A3B-NVFP4"   # default path if unset
 ```
 
 Engine options (`qbe_run <model_dir> ...`): `--dense i8|q6|bf16`, `--ctx N` (≤ 2048), `--reserve-mib N`,
-`--ram-cache-mib N`, `--profile path|none`, `--skip-w W`, `--stop ids`, `--bench N` (greedy benchmark),
+`--ram-cache-mib N`, `--profile path|none`, `--skip-w W`, `--mtp 0|1`, `--stop ids`, `--bench N` (greedy benchmark),
 `--check ref_dir` (compare against reference logits). Environment: `QBE_AHEAD`, `QBE_PK` (prefetch),
-`QBE_READ_PARTS` (SSD request split), `QBE_NO_GRAPHS`, `QBE_OLD_MOE`, `QBE_KEEP_BF16`.
+`QBE_READ_PARTS` (SSD request split), `QBE_PLAIN` (plain steps after MTP guesses go bad), `QBE_NO_GRAPHS`,
+`QBE_OLD_MOE`, `QBE_KEEP_BF16`.
 
 Tips: close browsers and GPU-heavy apps before running (more free VRAM = more expert slots). Free RAM helps too.
 
@@ -141,7 +158,7 @@ Tips: close browsers and GPU-heavy apps before running (more free VRAM = more ex
 | `src/cuda` | kernels: int8 / Q6 / BF16 GEMV, NVFP4, MoE, attention, Gated DeltaNet, router |
 | `src/model` | decoder layer, expert cache |
 | `tools/run` | `qbe_run` engine server (line protocol on stdin/stdout) and `chat.py` |
-| `tools/reference` | per-layer and full-model reference scripts (PyTorch) used for the correctness checks |
+| `tools/reference` | per-layer, full-model and MTP reference scripts (PyTorch) used for the correctness checks |
 | `tests/integration` | GEMV, layer and model parity checks; SSD read benchmark |
 | `benchmarks/micro` | PCIe, RAM and SSD microbenchmarks |
 | `docs` | architecture notes and the optimization log (Vietnamese) with every measurement |

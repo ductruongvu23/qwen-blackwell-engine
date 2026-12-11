@@ -79,6 +79,9 @@ struct ModelHead {
 // experts_in_vram = false leaves L.experts null: the caller supplies a table (see ExpertCache) before layer_step_moe.
 DecoderLayer load_layer(const TensorIndex& idx, int layer, DenseFormat fmt, DeviceArena& arena, int max_ctx = 4096,
                         bool experts_in_vram = true);
+// The same for any prefix, e.g. "mtp.layers.0.".
+DecoderLayer load_layer_at(const TensorIndex& idx, const std::string& prefix, DenseFormat fmt, DeviceArena& arena,
+                           int max_ctx, bool experts_in_vram);
 void reset_state(DecoderLayer& L, cudaStream_t s);
 // h: [S*D] residual streams on the device, updated in place. token: this step's input id (used by PLE).
 void layer_step(DecoderLayer& L, float* h, int64_t token, cudaStream_t s);
@@ -90,11 +93,47 @@ void layer_step(DecoderLayer& L, float* h, int64_t token, cudaStream_t s);
 void layer_step_attn_router(DecoderLayer& L, float* h, int64_t token, cudaStream_t s);
 void layer_step_moe(DecoderLayer& L, float* h, cudaStream_t s);
 // PLE host part for one step: reads the n-gram rows for `token`, queues their upload to L.ple.emb, updates history.
-void ple_fetch(DecoderLayer& L, int64_t token, cudaStream_t s);
+// dst: where the rows go on the device (default L.ple.emb).
+void ple_fetch(DecoderLayer& L, int64_t token, cudaStream_t s, float* dst = nullptr);
 // The PLE table row ids for `token` given L.ple's history (host side; exposed for tests).
 void ple_ids(const DecoderLayer::Ple& p, int64_t token, int64_t ids[DecoderLayer::Ple::HEADS]);
 
+// A few tokens through one layer at a time (speculative verification): every dense matrix is read once for all of
+// them (linear_n); attention and the DeltaNet / PLE recurrences go token by token, in order. One scratch set serves
+// all layers. Each token's arithmetic is the one-token path's, so results match layer_step bit for bit.
+struct LayerBatch {
+  static constexpr int N = 2;
+  int n = N;
+  float* h;        // [N][S*D] residual streams, updated in place
+  int* pos;        // device [N]: attention positions
+  float* ple_emb;  // [N][16 * 128]: PLE rows per token (ple_fetch with dst)
+  float *hn, *t_low, *mix, *inj_raw, *inj, *x_attn, *qg, *kb, *vb, *qr, *o, *y_attn, *qkv_raw, *qkv_c, *zb, *ab, *bb;
+  float *x_mlp, *logits, *topk_w, *act, *sh_g, *sh_u, *sh_out, *gate_logit, *y_mlp, *zeros;
+  int* topk_idx;  // [N][TOPK]: expert ids after layer_pre_n; the caller rewrites them into slots for layer_moe_n
+};
+LayerBatch make_layer_batch();
+// snap_*: if set, the recurrent state right after token 0 is copied there (null on attention layers / no PLE).
+void layer_pre_n(DecoderLayer& L, LayerBatch& b, float* snap_rec, float* snap_conv, float* snap_ple, cudaStream_t s);
+void layer_moe_n(DecoderLayer& L, LayerBatch& b, cudaStream_t s);
+
 ModelHead load_head(const TensorIndex& idx, DenseFormat fmt, DeviceArena& arena);
+// logits[n][vocab] for b.h.
+void head_logits_n(ModelHead& m, LayerBatch& b, float* logits, cudaStream_t s);
+
+// The checkpoint's multi-token-prediction layer (`mtp.*`), used as a draft model: from the last layer's streams at
+// position t and the embedding of token t+1 it predicts token t+2. transformers ignores these weights; the wiring here
+// (per-stream fc_hidden + fc_embedding, one full-attention layer, its own final mixer, the shared lm_head) is the one
+// tools/reference/mtp_probe.py found to agree with the main model (13/20 vs 2-3/20 for the alternatives).
+struct MtpHead {
+  const float *norm_e = nullptr, *norm_h = nullptr;
+  Linear fc_e, fc_h;
+  DecoderLayer layer;  // experts through the caller's table
+  ModelHead head;
+  float *emb, *e_proj, *hn, *h, *zeros;  // emb: the caller uploads token t+1's embedding [D] here
+};
+MtpHead load_mtp(const TensorIndex& idx, DenseFormat fmt, DeviceArena& arena, int max_ctx, const ModelHead& main);
+// m.h = the MTP layer's input streams, from h_last [S*D] and m.emb. Then run the layer halves on m.h and head_logits.
+void mtp_input(MtpHead& m, const float* h_last, cudaStream_t s);
 // logits[vocab] for residual streams h [S*D].
 void head_logits(ModelHead& m, const float* h, float* logits, cudaStream_t s);
 

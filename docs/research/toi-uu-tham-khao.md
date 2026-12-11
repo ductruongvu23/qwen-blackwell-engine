@@ -307,3 +307,34 @@ nhỏ (router + 2 router dự đoán, norm, hyper-connection) và GEMM I8 theo l
   lỗi), nên engine tự giảm kích thước khi khóa không được. `QBE_AHEAD=2` bật lại prefetch.
 - Chat sau thay đổi (2 lần mỗi prompt): code 25,1–29,3 tok/s (trước 21,4), truyện tiếng Việt 40,8–41,1 tok/s (trước
   37,3). Không còn prefetch nên nhiều expert phải đọc SSD hơn, `--skip-w` bỏ nhiều hơn: KLD 22 token 0,040 (trước 0,038).
+
+## 9. Giải mã suy đoán bằng lớp MTP của checkpoint (2026-12-11)
+
+- Checkpoint có 1 lớp MTP (`mtp.*`, BF16, nằm trong danh sách không lượng tử). transformers bỏ qua các tensor này
+  (`_keys_to_ignore_on_load_unexpected`), nên không có bản tham chiếu. `tools/reference/mtp_probe.py` thử các cách nối
+  mà hình dạng tensor cho phép, chấm theo số lần đoán trùng dự đoán của model chính trên 20 vị trí:
+  - norm embedding + `fc_embedding`, norm 4 stream (theo nhóm 2048) + `fc_hidden` từng stream, cộng lại → layer
+    attention có hyper-connection → `mtp.hyper_connection_mixer` → `lm_head` chung: **13/20**.
+  - Các cách nối khác: 2–3/20. Bỏ expert (chỉ shared expert): 6/20, nên phải giữ expert.
+- Engine: 256 expert MTP lượng tử một lần sang NVFP4 (`<model_dir>.qbe_mtp`, ~450 MB) và coi như "layer 40" của cache
+  expert. Khớp bản Python: KLD 0,0025, top-1 20/21; trùng model chính 14/21.
+- Lượt kiểm tra 2 token: `layer_pre_n` / `layer_moe_n` / `linear_n` (GEMV N cột, đọc trọng số một lần, cùng thứ tự
+  cộng nên kết quả trùng từng bit), lưu trạng thái DeltaNet/PLE sau token đầu để lùi lại khi đoán sai. KV của lớp MTP
+  chỉ phụ thuộc đầu vào nên khi chỉ cần giữ KV thì chạy nửa đầu layer, không đồng bộ, không expert.
+- Kiểm tra: greedy có và không MTP ra **giống hệt từng token** (300/300), có và không CUDA graph cũng giống hệt;
+  BF16 `--check` không đổi (KLD 9,9e-12).
+
+| Đo xen kẽ ABBA | Tắt MTP | Bật MTP | Đoán đúng |
+|---|---|---|---|
+| Greedy 400 token (`--bench`) | 28,3 / 31,0 / 32,5 / 34,3 tok/s | 33,3 / 36,0 / 36,2 / 36,5 tok/s | cao |
+| Chat code, temp 0,7, 300 token | 27,4 / 29,6 / 30,6 / 31,5 | 28,7 / 29,5 / 30,2 / 31,2 | ~85% |
+| Chat truyện tiếng Việt, temp 0,7 | 41,1 / 42,2 / 42,4 / 42,5 | 33,8 / 38,3 / 38,5 / 39,4 | ~35% |
+
+**Vì sao lợi ít:** một lượt 2 token vẫn phải nạp expert, MoE và attention của cả hai token; chỉ phần dense (~8 ms) và
+`lm_head` được dùng chung, nên một lượt tốn ~1,5 bước thường. Trên máy này đọc expert chiếm phần lớn thời gian mỗi
+token, nên hòa vốn ở ~55–60% đoán đúng. Có thêm chế độ tự thích ứng (đoán đúng gần đây < 55% thì chạy bước thường 64
+token rồi thử lại) nhưng văn xuôi vẫn chậm hơn ~11% (ít slot VRAM hơn ~95 expert, giữ KV MTP, các lượt thử).
+**Quyết định:** giữ tính năng, **mặc định tắt** (`--mtp 1` để bật), nên dùng khi greedy hoặc đầu ra rất dễ đoán.
+
+Ghi chú khác: `--skip-w` cần cache ấm. Không có profile (lần chạy đầu / `--profile none`) thì KLD 22 token là 0,17
+thay vì ~0,04.
